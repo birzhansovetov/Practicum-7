@@ -5,18 +5,10 @@ import (
 	"strconv"
 	"strings"
 
+	"bookstore/config"
 	"bookstore/models"
 
 	"github.com/gin-gonic/gin"
-)
-
-var (
-	Books          = []models.Book{}
-	Authors        = []models.Author{}
-	Categories     = []models.Category{}
-	NextBookID     = 1
-	NextAuthorID   = 1
-	NextCategoryID = 1
 )
 
 func GetBooks(c *gin.Context) {
@@ -32,75 +24,59 @@ func GetBooks(c *gin.Context) {
 	if err != nil || limit < 1 {
 		limit = 5
 	}
-
-	filtered := make([]models.Book, 0)
-
-	for _, book := range Books {
-		match := true
-
-		if categoryFilter != "" {
-			categoryID := findCategoryIDByName(categoryFilter)
-			if categoryID == 0 || book.CategoryID != categoryID {
-				match = false
-			}
-		}
-
-		if authorFilter != "" {
-			authorID := findAuthorIDByName(authorFilter)
-			if authorID == 0 || book.AuthorID != authorID {
-				match = false
-			}
-		}
-
-		if match {
-			filtered = append(filtered, book)
-		}
+	if limit > 100 {
+		limit = 100
 	}
 
-	start := (page - 1) * limit
-	if start >= len(filtered) {
-		c.JSON(http.StatusOK, gin.H{
-			"page":  page,
-			"limit": limit,
-			"total": len(filtered),
-			"data":  []models.Book{},
-		})
-		return
+	query := config.DB.Model(&models.Book{})
+
+	if categoryFilter != "" {
+		var category models.Category
+		if err := config.DB.Where("LOWER(name) = LOWER(?)", categoryFilter).First(&category).Error; err != nil {
+			c.JSON(http.StatusOK, gin.H{"page": page, "limit": limit, "total": 0, "data": []models.Book{}})
+			return
+		}
+		query = query.Where("category_id = ?", category.ID)
 	}
 
-	end := start + limit
-	if end > len(filtered) {
-		end = len(filtered)
+	if authorFilter != "" {
+		var author models.Author
+		if err := config.DB.Where("LOWER(name) = LOWER(?)", authorFilter).First(&author).Error; err != nil {
+			c.JSON(http.StatusOK, gin.H{"page": page, "limit": limit, "total": 0, "data": []models.Book{}})
+			return
+		}
+		query = query.Where("author_id = ?", author.ID)
 	}
+
+	var total int64
+	query.Count(&total)
+
+	var books []models.Book
+	offset := (page - 1) * limit
+	query.Offset(offset).Limit(limit).Find(&books)
 
 	c.JSON(http.StatusOK, gin.H{
 		"page":  page,
 		"limit": limit,
-		"total": len(filtered),
-		"data":  filtered[start:end],
+		"total": total,
+		"data":  books,
 	})
 }
 
 func GetBookByID(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid book id"})
+	id := c.Param("id")
+
+	var book models.Book
+	if err := config.DB.First(&book, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
 		return
 	}
 
-	for _, book := range Books {
-		if book.ID == id {
-			c.JSON(http.StatusOK, book)
-			return
-		}
-	}
-
-	c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
+	c.JSON(http.StatusOK, book)
 }
 
 func CreateBook(c *gin.Context) {
 	var book models.Book
-
 	if err := c.ShouldBindJSON(&book); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
@@ -111,115 +87,87 @@ func CreateBook(c *gin.Context) {
 		return
 	}
 
-	book.ID = NextBookID
-	NextBookID++
-	Books = append(Books, book)
+	if err := config.DB.Create(&book).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create book"})
+		return
+	}
 
 	c.JSON(http.StatusCreated, book)
 }
 
 func UpdateBook(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid book id"})
+	id := c.Param("id")
+
+	var existing models.Book
+	if err := config.DB.First(&existing, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
 		return
 	}
 
-	var updatedBook models.Book
-	if err := c.ShouldBindJSON(&updatedBook); err != nil {
+	var req models.Book
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
-	if errMsg := validateBook(updatedBook); errMsg != "" {
+	if errMsg := validateBook(req); errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
-	for i, book := range Books {
-		if book.ID == id {
-			updatedBook.ID = id
-			Books[i] = updatedBook
-			c.JSON(http.StatusOK, updatedBook)
-			return
-		}
-	}
+	existing.Title = req.Title
+	existing.AuthorID = req.AuthorID
+	existing.CategoryID = req.CategoryID
+	existing.Price = req.Price
 
-	c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
-}
-
-func DeleteBook(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid book id"})
+	if err := config.DB.Save(&existing).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update book"})
 		return
 	}
 
-	for i, book := range Books {
-		if book.ID == id {
-			Books = append(Books[:i], Books[i+1:]...)
-			c.JSON(http.StatusOK, gin.H{"message": "book deleted"})
-			return
-		}
+	c.JSON(http.StatusOK, existing)
+}
+
+func DeleteBook(c *gin.Context) {
+	id := c.Param("id")
+
+	var book models.Book
+	if err := config.DB.First(&book, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
+		return
 	}
 
-	c.JSON(http.StatusNotFound, gin.H{"error": "book not found"})
+	if err := config.DB.Delete(&book).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete book"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "book deleted"})
 }
 
 func validateBook(book models.Book) string {
 	if strings.TrimSpace(book.Title) == "" {
 		return "title is required"
 	}
-	if book.AuthorID <= 0 {
+	if book.AuthorID == 0 {
 		return "author_id is required"
 	}
-	if book.CategoryID <= 0 {
+	if book.CategoryID == 0 {
 		return "category_id is required"
 	}
 	if book.Price < 0 {
 		return "price must be at least 0"
 	}
-	if !authorExists(book.AuthorID) {
+
+	var author models.Author
+	if err := config.DB.First(&author, book.AuthorID).Error; err != nil {
 		return "author does not exist"
 	}
-	if !categoryExists(book.CategoryID) {
+
+	var category models.Category
+	if err := config.DB.First(&category, book.CategoryID).Error; err != nil {
 		return "category does not exist"
 	}
+
 	return ""
-}
-
-func authorExists(id int) bool {
-	for _, author := range Authors {
-		if author.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
-func categoryExists(id int) bool {
-	for _, category := range Categories {
-		if category.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
-func findAuthorIDByName(name string) int {
-	for _, author := range Authors {
-		if strings.EqualFold(author.Name, name) {
-			return author.ID
-		}
-	}
-	return 0
-}
-
-func findCategoryIDByName(name string) int {
-	for _, category := range Categories {
-		if strings.EqualFold(category.Name, name) {
-			return category.ID
-		}
-	}
-	return 0
 }
